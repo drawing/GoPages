@@ -1,4 +1,4 @@
-// GameScene: 主游戏场景（地图、塔、敌人、战斗）
+// GameScene: 主游戏场景（自由地形、代价场寻路、塔/经济/防御建筑、战斗）
 class GameScene extends Phaser.Scene {
   constructor() { super('Game'); }
 
@@ -16,12 +16,13 @@ class GameScene extends Phaser.Scene {
 
     // 状态
     this.state = {
-      gold: 120,
+      gold: 150,
       hp: 20,
       baseHp: 20,
       baseLevel: 1,
       wave: 0,
       kills: 0,
+      draws: 0, // 本局抽卡次数（抽卡价格递增）
       waveActive: false,
       interWave: true,
       gameOver: false,
@@ -41,7 +42,6 @@ class GameScene extends Phaser.Scene {
 
     // 生成地图
     this.mapData = MapGen.generate(CFG.MAP_COLS, CFG.MAP_ROWS);
-    this.pathPx = MapGen.pathToPixels(this.mapData.path, CFG.TILE);
 
     // 图层容器。塔与敌人共用 unitLayer，按 y 设 depth 实现正确遮挡
     this.mapLayer = this.add.container(0, 0);
@@ -52,11 +52,16 @@ class GameScene extends Phaser.Scene {
 
     this._drawMap();
 
-    // 塔数据（网格索引 -> tower 对象）
+    // 建筑注册表（网格索引 -> 建筑对象，含塔/金矿/墙）
     this.towers = {}; // key "x,y"
-    this.towerList = [];
+    this.towerList = []; // 仅攻击塔
     this.enemies = [];
     this.projectiles = [];
+
+    // 寻路代价场（放/拆建筑时重算）
+    this.fieldVersion = 0;
+    this.incomePerWave = 0;
+    this._recomputeFields();
 
     // 掉落塔池（等待玩家放置）
     this.pendingDrops = [];
@@ -70,12 +75,15 @@ class GameScene extends Phaser.Scene {
     // 输入
     this.input.on('pointerdown', (p) => this._onPointerDown(p));
     this.input.on('pointermove', (p) => this._onPointerMove(p));
+    this.input.keyboard.on('keydown-ESC', () => this._cancelSelection());
 
-    // 拖拽状态
+    // 拖拽/建造状态
     this.dragging = null;
+    this.selectedDrop = null;
+    this.selectedBuild = null; // 'mine' | 'wall'
 
     // 波次：预生成下一波，供 UI 预告与提前开战
-    this.nextWaveDef = makeWave(1);
+    this.nextWaveDef = makeWave(1, this.mapData.portals.length);
     this.nextWaveAt = 1500;
     this.currentAffix = null;
 
@@ -90,59 +98,64 @@ class GameScene extends Phaser.Scene {
   // ============ 地图绘制 ============
   _drawMap() {
     const T = CFG.TILE;
-    const { grid, cols, rows } = this.mapData;
+    const { grid, cols, rows, ores, portals } = this.mapData;
     for (let y = 0; y < rows; y++) {
       for (let x = 0; x < cols; x++) {
         const v = grid[y][x];
         let key = 'tile_grass';
-        if (v === 2) key = 'tile_buildable';
-        else if (v === 3) {
-          const r = Math.random();
-          key = r < 0.5 ? 'deco_tree' : (r < 0.85 ? 'deco_rock' : 'deco_flower');
-        }
+        if (v === 2) key = ores[`${x},${y}`] > 1 ? 'tile_ore_rich' : 'tile_ore';
         const img = this.add.image(x * T + T/2, y * T + T/2, key);
-        img.setScale(CFG.IS); // 贴图按 RS 倍生成，缩回设计尺寸
-        if (v === 2) {
-          img.setData('buildable', true);
-          img.setData('gx', x);
-          img.setData('gy', y);
-          img.setInteractive({ useHandCursor: true });
-          // 悬停高亮：鼠标移到可建造格时切换贴图，移开还原
-          img.on('pointerover', () => {
-            const k = `${x},${y}`;
-            if (!this.towers[k]) img.setTexture('tile_buildable_hover');
-          });
-          img.on('pointerout', () => {
-            img.setTexture('tile_buildable');
-          });
-        }
+        img.setScale(CFG.IS);
         this.mapLayer.add(img);
+
+        if (v === 1) {
+          // 山体：底边对齐格子底边，depth=底边 y，与单位 y 排序产生遮挡
+          const m = this.add.image(x * T + T/2, (y + 1) * T, 'mountain');
+          m.setOrigin(0.5, 1);
+          m.setScale(CFG.IS);
+          m.setDepth((y + 1) * T);
+          this.unitLayer.add(m);
+        } else if (v === 0 && Math.random() < 0.18) {
+          // 小装饰铺在草地上（不挡路不挡建造）
+          const dk = Math.random() < 0.6 ? 'deco_flower' : 'deco_pebble';
+          const d = this.add.image(
+            x * T + 12 + Math.random() * (T - 24),
+            y * T + 12 + Math.random() * (T - 24), dk);
+          d.setScale(CFG.IS);
+          this.mapLayer.add(d);
+        }
       }
     }
 
-    this._drawRoad();
-
-    // 起点/终点标记
-    const s = this.mapData.start, e = this.mapData.end;
+    // 出怪门（多个）
     const TS = CFG.TS;
-    const portal1 = this.add.graphics();
-    portal1.fillStyle(0x6b3ad9, 0.9);
-    portal1.fillEllipse(s.x * T + T/2, s.y * T + T/2, 34 * TS, 44 * TS);
-    portal1.lineStyle(3, PALETTE.ink, 1);
-    portal1.strokeEllipse(s.x * T + T/2, s.y * T + T/2, 34 * TS, 44 * TS);
-    portal1.fillStyle(0xc9a0ff, 0.7);
-    portal1.fillEllipse(s.x * T + T/2, s.y * T + T/2, 18 * TS, 26 * TS);
-    this.decoLayer.add(portal1);
+    for (const p of portals) {
+      const px = p.x * T + T/2, py = p.y * T + T/2;
+      const g = this.add.graphics();
+      g.fillStyle(0x6b3ad9, 0.9);
+      g.fillEllipse(px, py, 34 * TS, 44 * TS);
+      g.lineStyle(3, PALETTE.ink, 1);
+      g.strokeEllipse(px, py, 34 * TS, 44 * TS);
+      g.fillStyle(0xc9a0ff, 0.7);
+      g.fillEllipse(px, py, 18 * TS, 26 * TS);
+      this.decoLayer.add(g);
+      const label = this.add.text(px, py - 36 * TS, p.name, {
+        fontFamily: 'PingFang SC, sans-serif', fontSize: '13px', fontStyle: 'bold',
+        color: '#c9a0ff', stroke: '#2b1e14', strokeThickness: 3, resolution: CFG.RS,
+      }).setOrigin(0.5);
+      this.decoLayer.add(label);
+    }
 
-    // 基地（终点）—— 放大 + 可点击升级 + 血条
+    // 基地
+    const e = this.mapData.base;
     const bx = e.x * T + T/2, by = e.y * T + T/2;
     this.baseSprite = { x: bx, y: by };
-    this.baseGrid = { x: e.x, y: e.y }; // 记录基地网格坐标，供点击判定
+    this.baseGrid = { x: e.x, y: e.y };
     this.baseGfx = this.add.graphics();
     this.decoLayer.add(this.baseGfx);
     this._drawBase();
 
-    // 基地血条（独立对象，随 hp 更新）
+    // 基地血条
     this.baseBarW = 56;
     this.baseHpBg = this.add.rectangle(bx, by - 46, this.baseBarW, 8, PALETTE.hpBg).setDepth(8);
     this.baseHpBg.setStrokeStyle(2, PALETTE.ink, 0.9);
@@ -150,67 +163,13 @@ class GameScene extends Phaser.Scene {
     this.decoLayer.add(this.baseHpBg);
     this.decoLayer.add(this.baseHpFg);
 
-    // 基地可点击区域（覆盖整个基地）
+    // 基地可点击区域
     this.baseZone = this.add.zone(bx, by, 60, 60).setDepth(10);
     this.baseZone.setInteractive({ useHandCursor: true });
     this.baseZone.on('pointerover', () => { this.baseZone.setData('hover', true); this._drawBase(); });
     this.baseZone.on('pointerout', () => { this.baseZone.setData('hover', false); this._drawBase(); });
     this.baseZone.on('pointerdown', () => { this.events.emit('base-selected'); });
     this.decoLayer.add(this.baseZone);
-  }
-
-  // 连续道路：沿路径格画"圆 + 连接矩形"，转弯处自然圆角，
-  // 先画深色宽边再画浅色路面，烘焙成一张贴图盖在草地上
-  _drawRoad() {
-    const T = CFG.TILE;
-    const { grid, cols, rows } = this.mapData;
-    const RW = T * 0.62;
-    const g = this.make.graphics({ add: false });
-    g.scaleX = CFG.RS;
-    g.scaleY = CFG.RS;
-
-    const isPath = (x, y) => x >= 0 && x < cols && y >= 0 && y < rows && grid[y][x] === 1;
-    const passes = [
-      { w: RW + 10, color: PALETTE.pathEdge },
-      { w: RW, color: PALETTE.path },
-    ];
-    for (const pass of passes) {
-      g.fillStyle(pass.color, 1);
-      const half = pass.w / 2;
-      for (let y = 0; y < rows; y++) {
-        for (let x = 0; x < cols; x++) {
-          if (!isPath(x, y)) continue;
-          const cx = x * T + T/2, cy = y * T + T/2;
-          g.fillCircle(cx, cy, half);
-          if (isPath(x + 1, y)) g.fillRect(cx, cy - half, T, pass.w);
-          if (isPath(x, y + 1)) g.fillRect(cx - half, cy, pass.w, T);
-        }
-      }
-    }
-    // 路面碎石点缀
-    for (let y = 0; y < rows; y++) {
-      for (let x = 0; x < cols; x++) {
-        if (!isPath(x, y)) continue;
-        const cx = x * T + T/2, cy = y * T + T/2;
-        for (let i = 0; i < 3; i++) {
-          const px = cx + (Math.random() - 0.5) * (RW - 14);
-          const py = cy + (Math.random() - 0.5) * (RW - 14);
-          g.fillStyle(Math.random() < 0.5 ? 0xc9a878 : 0xe8caa0, 0.7);
-          g.fillCircle(px, py, 1 + Math.random() * 2);
-        }
-        if (Math.random() < 0.3) {
-          const px = cx + (Math.random() - 0.5) * (RW - 16);
-          const py = cy + (Math.random() - 0.5) * (RW - 16);
-          g.fillStyle(0x8a6a4a, 0.9);
-          g.fillCircle(px, py, 2 + Math.random() * 1.5);
-        }
-      }
-    }
-    if (this.textures.exists('road')) this.textures.remove('road');
-    g.generateTexture('road', CFG.MAP_W * CFG.RS, CFG.MAP_H * CFG.RS);
-    g.destroy();
-    const road = this.add.image(CFG.MAP_W/2, CFG.MAP_H/2, 'road').setScale(CFG.IS);
-    this.mapLayer.add(road);
   }
 
   // 绘制基地（随等级变化外观 + 悬停高亮）
@@ -221,7 +180,7 @@ class GameScene extends Phaser.Scene {
     const bx = this.baseSprite.x, by = this.baseSprite.y;
     const lvl = this.state.baseLevel || 1;
     const hover = this.baseZone && this.baseZone.getData('hover');
-    const sc = 1 + (lvl - 1) * 0.12; // 等级越高基地越大
+    const sc = 1 + (lvl - 1) * 0.12;
 
     if (hover) {
       g.fillStyle(PALETTE.gold, 0.25);
@@ -242,7 +201,6 @@ class GameScene extends Phaser.Scene {
     g.fillCircle(bx - 15 * sc, by - 9 * sc, 3.5 * sc);
     g.fillCircle(bx + 15 * sc, by - 9 * sc, 3.5 * sc);
 
-    // 等级标记：屋顶上的星星
     for (let i = 0; i < lvl; i++) {
       const sx = bx - (lvl - 1) * 8 + i * 16;
       const sy = by - 50 * sc;
@@ -253,12 +211,43 @@ class GameScene extends Phaser.Scene {
     }
   }
 
-  // 更新基地血条
   _updateBaseBar() {
     if (!this.baseHpFg) return;
     const ratio = Math.max(0, this.state.hp / this.state.baseHp);
     this.baseHpFg.width = this.baseBarW * ratio;
     this.baseHpFg.fillColor = ratio > 0.5 ? PALETTE.hp : (ratio > 0.25 ? 0xe89a3f : 0xff3a2a);
+  }
+
+  // ============ 寻路代价场 ============
+  _recomputeFields() {
+    this.fieldVersion++;
+    const entry = {};
+    const mines = [];
+    for (const key in this.towers) {
+      const b = this.towers[key];
+      entry[key] = BREAK_COST[b.kind];
+      if (b.kind === 'mine') mines.push({ x: b.gx, y: b.gy });
+    }
+    // 基地场：建筑可拆（有限代价），敌人永远有路
+    this.baseField = MapGen.computeField(this.mapData.grid, [this.mapData.base], entry);
+    // 工程兵场：以所有金矿为源，其它建筑视为墙（绕路去拆矿）
+    if (mines.length) {
+      const blocked = {};
+      for (const key in this.towers) {
+        if (this.towers[key].kind !== 'mine') blocked[key] = Infinity;
+      }
+      this.mineField = MapGen.computeField(this.mapData.grid, mines, blocked);
+    } else {
+      this.mineField = null;
+    }
+    // 每波产出预告
+    let inc = 0;
+    for (const m of mines) {
+      const b = this.towers[`${m.x},${m.y}`];
+      inc += BUILDINGS.mine.output[b.level - 1] * (this.mapData.ores[`${m.x},${m.y}`] || 1);
+    }
+    this.incomePerWave = Math.round(inc);
+    this.events.emit('income-changed', this.incomePerWave);
   }
 
   // ============ 粒子 ============
@@ -300,6 +289,7 @@ class GameScene extends Phaser.Scene {
           at: (group.delay || 0) + i * group.gap,
           hpMul: group.hpMul,
           speedMul: group.speedMul,
+          portal: group.portal || 0,
           elite: false,
         });
       }
@@ -315,7 +305,8 @@ class GameScene extends Phaser.Scene {
     this.waveQueue.sort((a, b) => a.at - b.at);
     this.waveStart = this.gameTime;
 
-    this.events.emit('wave-start', { n: this.state.wave, affix: def.affix, eliteCount: def.eliteCount, boss: def.boss });
+    const portalNames = def.portalIdxs.map(i => this.mapData.portals[i].name);
+    this.events.emit('wave-start', { n: this.state.wave, affix: def.affix, eliteCount: def.eliteCount, boss: def.boss, portalNames });
   }
 
   _spawnFromQueue() {
@@ -332,14 +323,35 @@ class GameScene extends Phaser.Scene {
   _endWave() {
     this.state.waveActive = false;
     this.state.interWave = true;
-    // 自动掉落 + 战利品三选一
-    const autoDrops = 1 + this.state.mods.extraDrop + (this.state.wave % 3 === 0 ? 1 : 0);
-    for (let i = 0; i < autoDrops; i++) this._rollDrop();
+
+    // 金矿结算产出（富矿 x1.6，点金手等金币加成生效）
+    for (const key in this.towers) {
+      const b = this.towers[key];
+      if (b.kind !== 'mine') continue;
+      const rich = this.mapData.ores[key] || 1;
+      const amt = Math.round(BUILDINGS.mine.output[b.level - 1] * rich * this.state.mods.goldMul);
+      this.state.gold += amt;
+      this._showFloatText(b.x, b.y - 44, `+${amt} 金`, PALETTE.gold);
+      this._emitter('gold', PALETTE.gold).explode(8, b.x, b.y - 10);
+    }
+    this.events.emit('gold-changed', this.state.gold);
+
+    // 建筑战后修缮：回复 30% 耐久
+    for (const key in this.towers) {
+      const b = this.towers[key];
+      if (b.hp < b.maxHp) {
+        b.hp = Math.min(b.maxHp, b.hp + b.maxHp * 0.3);
+        this._updateBuildingBar(b);
+      }
+    }
+
+    // 免费补给：每波战利品三选一；幸运天赋额外掉塔
+    for (let i = 0; i < this.state.mods.extraDrop; i++) this._rollDrop();
     this.events.emit('offer-loot', this.rollLootOptions());
     if (this.state.wave % 3 === 0) {
       this.events.emit('offer-talent');
     }
-    this.nextWaveDef = makeWave(this.state.wave + 1);
+    this.nextWaveDef = makeWave(this.state.wave + 1, this.mapData.portals.length);
     this.nextWaveAt = this.gameTime + 4000;
     this.events.emit('wave-end', this.state.wave);
   }
@@ -362,6 +374,30 @@ class GameScene extends Phaser.Scene {
     this.time.timeScale = this.speed;
     this.tweens.timeScale = this.speed;
     return this.speed;
+  }
+
+  // ============ 抽卡与经济 ============
+  drawCost() {
+    return Math.min(160, 40 + this.state.draws * 5);
+  }
+
+  buyDraw() {
+    if (this.state.gameOver) return false;
+    if (this.pendingDrops.length >= 6) {
+      this.events.emit('hint', '待放置栏已满，先放置再抽');
+      return false;
+    }
+    const cost = this.drawCost();
+    if (this.state.gold < cost) {
+      this.events.emit('hint', '金币不足，无法抽卡！');
+      return false;
+    }
+    this.state.gold -= cost;
+    this.state.draws++;
+    this._rollDrop();
+    this.events.emit('gold-changed', this.state.gold);
+    this.events.emit('draw-cost-changed', this.drawCost());
+    return true;
   }
 
   _rollDrop() {
@@ -413,21 +449,24 @@ class GameScene extends Phaser.Scene {
     this.events.emit('drops-updated', this.pendingDrops);
   }
 
+  // ============ 敌人 ============
   _spawnEnemy(item) {
     const def = ENEMY_TYPES[item.type];
     const affix = this.currentAffix || {};
     const elite = !!item.elite;
-    const start = this.pathPx[0];
-    const spr = this.add.image(start.x, start.y, `enemy_${item.type}`);
+    const portal = this.mapData.portals[item.portal || 0];
+    const T = CFG.TILE;
+    const sx = portal.x * T + T/2, sy = portal.y * T + T/2;
+    const spr = this.add.image(sx, sy, `enemy_${item.type}`);
     this.unitLayer.add(spr);
 
     const visualScale = elite ? 1.25 : 1;
     const hp = Math.round(def.hp * item.hpMul * (elite ? 3.2 : 1));
     const vsize = def.size * visualScale;
     const barW = vsize * 2;
-    const hpBg = this.add.rectangle(start.x, start.y - vsize - 9, barW, 5, PALETTE.hpBg).setDepth(5000);
+    const hpBg = this.add.rectangle(sx, sy - vsize - 9, barW, 5, PALETTE.hpBg).setDepth(5000);
     hpBg.setStrokeStyle(1, PALETTE.ink, 0.8);
-    const hpFg = this.add.rectangle(start.x - barW/2, start.y - vsize - 9, barW, 5, elite ? PALETTE.gold : PALETTE.hp).setOrigin(0, 0.5).setDepth(5001);
+    const hpFg = this.add.rectangle(sx - barW/2, sy - vsize - 9, barW, 5, elite ? PALETTE.gold : PALETTE.hp).setOrigin(0, 0.5).setDepth(5001);
     this.unitLayer.add(hpBg);
     this.unitLayer.add(hpFg);
 
@@ -436,8 +475,16 @@ class GameScene extends Phaser.Scene {
       hp, maxHp: hp,
       speed: def.speed * item.speedMul,
       baseSpeed: def.speed * item.speedMul,
-      pathIdx: 0,
-      x: start.x, y: start.y,
+      x: sx, y: sy,
+      gx: portal.x, gy: portal.y,
+      wp: null, // 当前移动目标（像素）
+      state: 'walk', // walk | attack
+      attackTarget: null,
+      atkCd: 0,
+      fieldV: -1,
+      prog: Infinity, // 距基地的场距离（塔索敌用，越小越优先）
+      jx: (Math.random() - 0.5) * T * 0.3, // 路径横向抖动，避免排成单行线
+      jy: (Math.random() - 0.5) * T * 0.3,
       slowUntil: 0, slowFactor: 1, flashUntil: 0,
       dot: null,
       gold: Math.round(def.gold * this.state.mods.goldMul * (affix.goldMul || 1) * (elite ? 3 : 1)),
@@ -457,16 +504,98 @@ class GameScene extends Phaser.Scene {
     this.tweens.add({ targets: spr, scaleX: CFG.IS * visualScale, scaleY: CFG.IS * visualScale, duration: 250, ease: 'Back.Out' });
 
     this.enemies.push(enemy);
-    if (elite) this._showFloatText(start.x, start.y - 30, '精英!', PALETTE.gold);
+    if (elite) this._showFloatText(sx, sy - 30, '精英!', PALETTE.gold);
   }
 
-  // ============ 塔 ============
+  // 为地面敌人挑选下一步：沿代价场梯度走；下一格有建筑则转入拆建筑
+  _pickStep(e) {
+    const T = CFG.TILE;
+    const gx = Math.floor(e.x / T), gy = Math.floor(e.y / T);
+    e.gx = gx; e.gy = gy;
+    const base = this.mapData.base;
+    if (gx === base.x && gy === base.y) {
+      this._enemyReachBase(e);
+      return;
+    }
+
+    let field = this.baseField;
+    if (e.def.eco && this.mineField && isFinite(this.mineField[gy][gx])) {
+      field = this.mineField;
+    }
+    const bd = this.baseField[gy][gx];
+    e.prog = isFinite(bd) ? bd : Phaser.Math.Distance.Between(e.x, e.y, this.baseSprite.x, this.baseSprite.y) / T;
+
+    let best = null, bestD = Infinity;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = gx + dx, ny = gy + dy;
+      if (nx < 0 || nx >= this.mapData.cols || ny < 0 || ny >= this.mapData.rows) continue;
+      if (this.mapData.grid[ny][nx] === 1) continue;
+      const d = field[ny][nx];
+      if (d < bestD || (d === bestD && Math.random() < 0.5)) { bestD = d; best = { x: nx, y: ny }; }
+    }
+    if (!best || !isFinite(bestD)) {
+      // 兜底：直走基地（正常不会发生，基地场建筑可拆永远有路）
+      e.wp = { x: this.baseSprite.x, y: this.baseSprite.y };
+      return;
+    }
+    const b = this.towers[`${best.x},${best.y}`];
+    if (b) {
+      e.state = 'attack';
+      e.attackTarget = b;
+      e.wp = { x: b.x, y: b.y };
+      e.atkCd = Math.min(e.atkCd, 0.3);
+    } else {
+      e.state = 'walk';
+      e.wp = { x: best.x * T + T/2 + e.jx, y: best.y * T + T/2 + e.jy };
+    }
+  }
+
+  // 朝目标移动，返回是否已到达 stopDist 内
+  _moveToward(e, tx, ty, speed, sdt, stopDist) {
+    const dx = tx - e.x, dy = ty - e.y;
+    const d = Math.hypot(dx, dy);
+    if (d <= stopDist) return true;
+    const step = speed * sdt;
+    if (step >= d - stopDist) {
+      e.x = tx - dx / d * stopDist;
+      e.y = ty - dy / d * stopDist;
+      return true;
+    }
+    e.x += dx / d * step;
+    e.y += dy / d * step;
+    return false;
+  }
+
+  // ============ 建筑（塔/金矿/墙） ============
+  // 放置校验：what = 'tower' | 'mine' | 'wall'
+  canPlaceAt(gx, gy, what) {
+    const { grid, cols, rows, base, portals } = this.mapData;
+    if (gx < 0 || gx >= cols || gy < 0 || gy >= rows) return { ok: false, why: '超出地图' };
+    const v = grid[gy][gx];
+    if (v === 1) return { ok: false, why: '山地无法建造' };
+    if (what === 'mine' && v !== 2) return { ok: false, why: '金矿只能建在矿脉上' };
+    if (what !== 'mine' && v !== 0) return { ok: false, why: '矿脉格只能建金矿' };
+    const key = `${gx},${gy}`;
+    if (this.towers[key]) return { ok: false, why: '该格已有建筑' };
+    if (gx === base.x && gy === base.y) return { ok: false, why: '不能建在基地上' };
+    for (const p of portals) {
+      if (gx === p.x && gy === p.y) return { ok: false, why: '不能堵住出怪门' };
+    }
+    const T = CFG.TILE;
+    for (const e of this.enemies) {
+      if (e.dead || e.flying) continue;
+      if (Math.floor(e.x / T) === gx && Math.floor(e.y / T) === gy) return { ok: false, why: '敌人正在经过该格' };
+      if (e.wp && Math.floor(e.wp.x / T) === gx && Math.floor(e.wp.y / T) === gy) return { ok: false, why: '敌人正在经过该格' };
+    }
+    return { ok: true };
+  }
+
   placeTower(gx, gy, type, star) {
     const key = `${gx},${gy}`;
     if (this.towers[key]) return false;
     const T = CFG.TILE;
     const spr = this.add.image(gx * T + T/2, gy * T + T/2, `tower_${type}_${star}`);
-    spr.setDepth(spr.y); // y 排序：靠下的单位盖住靠上的
+    spr.setDepth(spr.y);
     spr.setData('gx', gx); spr.setData('gy', gy);
     this.unitLayer.add(spr);
 
@@ -475,11 +604,16 @@ class GameScene extends Phaser.Scene {
 
     const def = TOWER_TYPES[type];
     const tower = {
-      gx, gy, type, star, spr, def,
+      kind: 'tower', gx, gy, type, star, spr, def,
       x: spr.x, y: spr.y,
+      hp: towerHp(star), maxHp: towerHp(star),
+      invested: this._towerValue({ star }),
       cooldown: 0,
       target: null,
       auraRing: null,
+      flashUntil: 0, _tintState: '',
+      hpBg: null, hpFg: null,
+      dead: false,
     };
     if (type === 'buff') {
       const ring = this.add.circle(tower.x, tower.y, 100, def.color, 0.07);
@@ -491,12 +625,50 @@ class GameScene extends Phaser.Scene {
     this.towers[key] = tower;
     this.towerList.push(tower);
     this._recalcAuras();
+    this._recomputeFields();
+    return true;
+  }
+
+  // 建造金矿/石墙（花金币，建造模式可连续放置）
+  placeBuilding(gx, gy, kind) {
+    const chk = this.canPlaceAt(gx, gy, kind);
+    if (!chk.ok) { this.events.emit('hint', chk.why); return false; }
+    const def = BUILDINGS[kind];
+    if (this.state.gold < def.cost) { this.events.emit('hint', '金币不足！'); return false; }
+    this.state.gold -= def.cost;
+    this.events.emit('gold-changed', this.state.gold);
+
+    const key = `${gx},${gy}`;
+    const T = CFG.TILE;
+    const tex = kind === 'mine' ? 'tower_mine_1' : 'tower_wall';
+    const spr = this.add.image(gx * T + T/2, gy * T + T/2, tex);
+    spr.setDepth(spr.y);
+    this.unitLayer.add(spr);
+    spr.setScale(0.3 * CFG.IS);
+    this.tweens.add({ targets: spr, scaleX: CFG.IS, scaleY: CFG.IS, duration: 300, ease: 'Back.Out' });
+
+    const b = {
+      kind, gx, gy, type: kind, star: 1, spr,
+      x: spr.x, y: spr.y,
+      hp: def.hp, maxHp: def.hp,
+      invested: def.cost,
+      level: 1,
+      flashUntil: 0, _tintState: '',
+      hpBg: null, hpFg: null,
+      dead: false,
+    };
+    this.towers[key] = b;
+    this._recomputeFields();
     return true;
   }
 
   upgradeTower(tower, newStar) {
     tower.star = newStar;
     tower.spr.setTexture(`tower_${tower.type}_${newStar}`);
+    tower.maxHp = towerHp(newStar);
+    tower.hp = tower.maxHp; // 升星满耐久
+    tower.invested = this._towerValue({ star: newStar });
+    this._updateBuildingBar(tower);
     const flash = this.add.circle(tower.x, tower.y, 30, PALETTE.gold, 0.6);
     this.fxLayer.add(flash);
     this.tweens.add({
@@ -507,26 +679,117 @@ class GameScene extends Phaser.Scene {
     this._recalcAuras();
   }
 
-  sellTower(tower) {
-    const key = `${tower.gx},${tower.gy}`;
+  // 金矿升级（level 与 star 同步，复用贴图命名）
+  upgradeMine(b) {
+    const def = BUILDINGS.mine;
+    if (b.level >= def.maxLevel) return false;
+    const cost = def.upCosts[b.level - 1];
+    if (this.state.gold < cost) return false;
+    this.state.gold -= cost;
+    b.level++;
+    b.star = b.level;
+    b.invested += cost;
+    b.maxHp += def.hpPerLevel;
+    b.hp += def.hpPerLevel;
+    b.spr.setTexture(`tower_mine_${b.level}`);
+    this._updateBuildingBar(b);
+    this.events.emit('gold-changed', this.state.gold);
+    this._emitter('gold', PALETTE.gold).explode(14, b.x, b.y - 10);
+    this._showFloatText(b.x, b.y - 44, `金矿 Lv.${b.level}!`, PALETTE.gold);
+    this._recomputeFields();
+    return true;
+  }
+
+  repairCost(b) {
+    return Math.ceil((1 - b.hp / b.maxHp) * b.invested * 0.8);
+  }
+
+  repairBuilding(b) {
+    if (b.hp >= b.maxHp) return false;
+    const cost = this.repairCost(b);
+    if (this.state.gold < cost) { this.events.emit('hint', '金币不足，无法修理！'); return false; }
+    this.state.gold -= cost;
+    b.hp = b.maxHp;
+    this._updateBuildingBar(b);
+    this.events.emit('gold-changed', this.state.gold);
+    this._emitter('gold', PALETTE.gold).explode(8, b.x, b.y - 10);
+    return true;
+  }
+
+  sellTower(b) {
+    const key = `${b.gx},${b.gy}`;
     delete this.towers[key];
-    this.towerList = this.towerList.filter(t => t !== tower);
-    const refund = Math.round(this._towerValue(tower) * 0.6);
+    this.towerList = this.towerList.filter(t => t !== b);
+    const refund = Math.round(b.invested * 0.6);
     this.state.gold += refund;
     this.events.emit('gold-changed', this.state.gold);
-    if (tower.auraRing) {
-      this.tweens.killTweensOf(tower.auraRing);
-      tower.auraRing.destroy();
+    if (b.auraRing) {
+      this.tweens.killTweensOf(b.auraRing);
+      b.auraRing.destroy();
     }
     this.tweens.add({
-      targets: tower.spr, scale: 0, alpha: 0, duration: 250,
-      onComplete: () => tower.spr.destroy()
+      targets: b.spr, scale: 0, alpha: 0, duration: 250,
+      onComplete: () => b.spr.destroy()
     });
+    if (b.hpBg) { b.hpBg.destroy(); b.hpFg.destroy(); }
+    b.dead = true;
     this._recalcAuras();
+    this._recomputeFields();
   }
 
   _towerValue(tower) {
     return 30 * Math.pow(2.2, tower.star - 1);
+  }
+
+  // 建筑血条（受伤才显示）
+  _updateBuildingBar(b) {
+    if (b.hp >= b.maxHp) {
+      if (b.hpBg) { b.hpBg.destroy(); b.hpFg.destroy(); b.hpBg = null; b.hpFg = null; }
+      return;
+    }
+    const W = 44;
+    if (!b.hpBg) {
+      b.hpBg = this.add.rectangle(b.x, b.y - 46, W, 5, PALETTE.hpBg).setDepth(5000);
+      b.hpBg.setStrokeStyle(1, PALETTE.ink, 0.8);
+      b.hpFg = this.add.rectangle(b.x - W/2, b.y - 46, W, 5, 0x6ec8e8).setOrigin(0, 0.5).setDepth(5001);
+      this.unitLayer.add(b.hpBg);
+      this.unitLayer.add(b.hpFg);
+    }
+    b.hpFg.width = W * Math.max(0, b.hp / b.maxHp);
+  }
+
+  _damageBuilding(b, dmg, e) {
+    if (b.dead) return;
+    b.hp -= dmg;
+    b.flashUntil = this.gameTime + 70;
+    this._updateBuildingBar(b);
+    this._showFloatText(b.x + (Math.random() - 0.5) * 10, b.y - 30, `-${Math.round(dmg)}`, 0xff9a6b);
+    this._emitter('hit', 0xff9a6b).explode(4, b.x, b.y - 10);
+    if (b.hp <= 0) this._destroyBuilding(b);
+  }
+
+  _destroyBuilding(b) {
+    if (b.dead) return;
+    b.dead = true;
+    const key = `${b.gx},${b.gy}`;
+    delete this.towers[key];
+    this.towerList = this.towerList.filter(t => t !== b);
+    if (b.auraRing) {
+      this.tweens.killTweensOf(b.auraRing);
+      b.auraRing.destroy();
+    }
+    const name = b.kind === 'tower' ? TOWER_TYPES[b.type].name : BUILDINGS[b.kind].name;
+    this.events.emit('hint', `${name} 被摧毁了！`);
+    this._emitter('death', 0x9a9088).explode(16, b.x, b.y);
+    this.cameras.main.shake(120, 0.003);
+    this.tweens.add({
+      targets: b.spr, scale: 0, alpha: 0, angle: 90, duration: 300,
+      onComplete: () => b.spr.destroy()
+    });
+    if (b.hpBg) { b.hpBg.destroy(); b.hpFg.destroy(); }
+    this.events.emit('building-destroyed', b);
+    this._recalcAuras();
+    this._recomputeFields();
   }
 
   // ============ 大本营升级 ============
@@ -582,22 +845,36 @@ class GameScene extends Phaser.Scene {
   }
 
   // ============ 输入 ============
+  _cancelSelection() {
+    this.selectedDrop = null;
+    this.selectedBuild = null;
+    this.events.emit('drop-selected', null);
+    this.events.emit('build-selected', null);
+    this._clearGhost();
+  }
+
   _onPointerDown(p) {
     if (this.state.gameOver) return;
+    if (p.rightButtonDown()) { this._cancelSelection(); return; }
     // 相机 zoom=RS 后，p.x/p.y 是缓冲空间坐标，须用 worldX/worldY 取世界坐标
     const wx = p.worldX, wy = p.worldY;
     if (wx >= CFG.MAP_W) return;
+    const gx = Math.floor(wx / CFG.TILE);
+    const gy = Math.floor(wy / CFG.TILE);
+    const key = `${gx},${gy}`;
+
+    // 建造模式（金矿/墙）：校验后放置，保持模式可连续建造
+    if (this.selectedBuild) {
+      this.placeBuilding(gx, gy, this.selectedBuild);
+      return;
+    }
 
     if (this.selectedDrop) {
-      const gx = Math.floor(wx / CFG.TILE);
-      const gy = Math.floor(wy / CFG.TILE);
-      const key = `${gx},${gy}`;
       const drop = this.selectedDrop;
-
       // 情况 A：点到已有塔 → 尝试合成（同类型同星级）
       const existing = this.towers[key];
       if (existing) {
-        if (existing.type === drop.type && existing.star === drop.star && existing.star < 4) {
+        if (existing.kind === 'tower' && existing.type === drop.type && existing.star === drop.star && existing.star < 4) {
           let newStar = existing.star + 1;
           if (this.state.mods.mergeJump > 0 && Math.random() < this.state.mods.mergeJump && newStar < 4) {
             newStar = Math.min(4, newStar + 1);
@@ -605,46 +882,37 @@ class GameScene extends Phaser.Scene {
           }
           this.upgradeTower(existing, newStar);
           this._consumeDrop(drop);
-          return;
         } else {
-          this.events.emit('hint', existing.star >= 4 ? '已满星，无法合成' : '类型或星级不同，无法合成');
-          return;
+          this.events.emit('hint', existing.kind !== 'tower' ? '该格是功能建筑，无法合成' : (existing.star >= 4 ? '已满星，无法合成' : '类型或星级不同，无法合成'));
         }
+        return;
       }
-
-      // 情况 B：点到可建造空地 → 放置
-      if (this.mapData.buildable.has(key)) {
+      // 情况 B：空地放置
+      const chk = this.canPlaceAt(gx, gy, 'tower');
+      if (chk.ok) {
         this.placeTower(gx, gy, drop.type, drop.star);
         this._consumeDrop(drop);
+      } else {
+        this.events.emit('hint', chk.why);
       }
       return;
     }
 
-    // 点击已有塔：选中显示信息
-    const gx = Math.floor(wx / CFG.TILE);
-    const gy = Math.floor(wy / CFG.TILE);
-    const key = `${gx},${gy}`;
-    // 点击基地格：交给基地 zone 处理，不覆盖基地面板
-    if (this.baseGrid && gx === this.baseGrid.x && gy === this.baseGrid.y) {
-      return;
-    }
-    if (this.towers[key]) {
-      this.events.emit('tower-selected', this.towers[key]);
-    } else {
-      this.events.emit('tower-selected', null);
-    }
+    // 点击基地格：交给基地 zone 处理
+    if (this.baseGrid && gx === this.baseGrid.x && gy === this.baseGrid.y) return;
+    // 点击已有建筑：选中显示信息
+    this.events.emit('tower-selected', this.towers[key] || null);
   }
 
   _onPointerMove(p) {
     const wx = p.worldX, wy = p.worldY;
-    if (wx >= CFG.MAP_W) { this._clearGhost(); return; }
-    if (!this.selectedDrop) { this._clearGhost(); return; }
+    if (wx >= CFG.MAP_W || (!this.selectedDrop && !this.selectedBuild)) { this._clearGhost(); return; }
     const gx = Math.floor(wx / CFG.TILE);
     const gy = Math.floor(wy / CFG.TILE);
     const key = `${gx},${gy}`;
     const T = CFG.TILE;
     if (!this.ghost) {
-      this.ghost = this.add.image(0, 0, `tower_${this.selectedDrop.type}_${this.selectedDrop.star}`);
+      this.ghost = this.add.image(0, 0, '__WHITE');
       this.ghost.setScale(CFG.IS);
       this.ghost.setAlpha(0.6);
       this.ghost.setDepth(10);
@@ -652,30 +920,35 @@ class GameScene extends Phaser.Scene {
       this.ghostRange.setStrokeStyle(2, 0xffffff, 0.5);
       this.ghostRange.setDepth(9);
     }
-    this.ghost.setTexture(`tower_${this.selectedDrop.type}_${this.selectedDrop.star}`);
     this.ghost.setPosition(gx * T + T/2, gy * T + T/2);
     this.ghostRange.setPosition(gx * T + T/2, gy * T + T/2);
-    const def = TOWER_TYPES[this.selectedDrop.type];
-    const mul = STAR_MUL[this.selectedDrop.star];
-    const range = def.range * mul.range * this.state.mods.rangeMul;
-    this.ghostRange.setRadius(range);
 
-    const existing = this.towers[key];
-    let ok, tintColor;
-    if (existing) {
-      const canMerge = existing.type === this.selectedDrop.type
-        && existing.star === this.selectedDrop.star
-        && existing.star < 4;
-      ok = canMerge;
-      tintColor = canMerge ? PALETTE.gold : 0xff6b6b;
-      this.ghost.setAlpha(canMerge ? 0.4 : 0.6);
+    let ok, tex, showRange = false;
+    if (this.selectedBuild) {
+      const kind = this.selectedBuild;
+      tex = kind === 'mine' ? 'tower_mine_1' : 'tower_wall';
+      ok = this.canPlaceAt(gx, gy, kind).ok && this.state.gold >= BUILDINGS[kind].cost;
+      this.ghostRange.setVisible(false);
     } else {
-      ok = this.mapData.buildable.has(key);
-      tintColor = ok ? 0xffffff : 0xff6b6b;
-      this.ghost.setAlpha(0.6);
+      const drop = this.selectedDrop;
+      tex = `tower_${drop.type}_${drop.star}`;
+      const existing = this.towers[key];
+      if (existing) {
+        ok = existing.kind === 'tower' && existing.type === drop.type && existing.star === drop.star && existing.star < 4;
+        this.ghost.setAlpha(ok ? 0.4 : 0.6);
+      } else {
+        ok = this.canPlaceAt(gx, gy, 'tower').ok;
+        this.ghost.setAlpha(0.6);
+      }
+      const def = TOWER_TYPES[drop.type];
+      const mul = STAR_MUL[drop.star];
+      this.ghostRange.setRadius(def.range * mul.range * this.state.mods.rangeMul);
+      this.ghostRange.setVisible(true);
+      showRange = true;
     }
-    this.ghost.setTint(tintColor);
-    this.ghostRange.setStrokeStyle(2, ok ? 0xffffff : 0xff6b6b, 0.6);
+    this.ghost.setTexture(tex);
+    this.ghost.setTint(ok ? 0xffffff : 0xff6b6b);
+    if (showRange) this.ghostRange.setStrokeStyle(2, ok ? 0xffffff : 0xff6b6b, 0.6);
   }
 
   _clearGhost() {
@@ -685,7 +958,17 @@ class GameScene extends Phaser.Scene {
 
   selectDrop(drop) {
     this.selectedDrop = drop;
+    this.selectedBuild = null;
+    this.events.emit('build-selected', null);
     this.events.emit('drop-selected', drop);
+  }
+
+  selectBuild(kind) {
+    this.selectedBuild = this.selectedBuild === kind ? null : kind;
+    this.selectedDrop = null;
+    this.events.emit('drop-selected', null);
+    this.events.emit('build-selected', this.selectedBuild);
+    if (!this.selectedBuild) this._clearGhost();
   }
 
   _consumeDrop(drop) {
@@ -704,6 +987,7 @@ class GameScene extends Phaser.Scene {
     const sdt = dt * this.speed;
     this.gameTime += sdt * 1000;
     const gt = this.gameTime;
+    const T = CFG.TILE;
 
     if (this.state.interWave && gt >= this.nextWaveAt) this.startNextWave();
     if (this.state.waveActive) this._spawnFromQueue();
@@ -729,24 +1013,63 @@ class GameScene extends Phaser.Scene {
         e.hp -= e.dot.dmg;
         e.dot.nextTick = gt + e.dot.tick * 1000;
         if (e.dot.nextTick > gt + e.dot.dur * 1000) e.dot = null;
-        this._showFloatText(e.spr.x, e.spr.y - 20, `-${e.dot.dmg}`, 0xc9a0ff);
+        this._showFloatText(e.spr.x, e.spr.y - 20, `-${Math.round(e.dot.dmg)}`, 0xc9a0ff);
         if (e.hp <= 0) { this._killEnemy(e); continue; }
       }
-      const target = this.pathPx[e.pathIdx + 1];
-      if (!target) {
-        this._enemyReachBase(e);
-        continue;
-      }
-      const dx = target.x - e.x, dy = target.y - e.y;
-      const dist = Math.hypot(dx, dy);
-      const step = speed * sdt;
-      if (step >= dist) {
-        e.x = target.x; e.y = target.y;
-        e.pathIdx++;
+
+      let dx = 0;
+      if (e.flying) {
+        // 飞行单位无视地形与建筑，直扑基地
+        dx = this.baseSprite.x - e.x;
+        e.prog = Phaser.Math.Distance.Between(e.x, e.y, this.baseSprite.x, this.baseSprite.y) / T;
+        if (this._moveToward(e, this.baseSprite.x, this.baseSprite.y, speed, sdt, T * 0.35)) {
+          this._enemyReachBase(e);
+          continue;
+        }
       } else {
-        e.x += dx / dist * step;
-        e.y += dy / dist * step;
+        // 场版本变化（放/拆建筑）→ 重新决策
+        if (e.fieldV !== this.fieldVersion) {
+          e.fieldV = this.fieldVersion;
+          if (e.state === 'attack' && (!e.attackTarget || e.attackTarget.dead)) {
+            e.state = 'walk'; e.wp = null; e.attackTarget = null;
+          } else if (e.state === 'walk') {
+            e.wp = null;
+          }
+        }
+        if (e.state === 'attack') {
+          const b = e.attackTarget;
+          if (!b || b.dead) {
+            e.state = 'walk'; e.wp = null; e.attackTarget = null;
+          } else {
+            dx = b.x - e.x;
+            if (!this._moveToward(e, b.x, b.y, speed, sdt, T * 0.62)) {
+              // 还在贴近建筑
+            } else {
+              e.atkCd -= sdt;
+              if (e.atkCd <= 0) {
+                e.atkCd = e.def.atkRate;
+                let dmg = e.def.atk * (e.elite ? 1.6 : 1);
+                if (e.def.eco && b.kind === 'mine') dmg *= 3;
+                this._damageBuilding(b, dmg, e);
+              }
+            }
+          }
+        }
+        if (e.state === 'walk') {
+          if (!e.wp) {
+            this._pickStep(e);
+            if (e.dead) continue;
+          }
+          // _pickStep 可能已转入拆建筑状态，当帧不再按走路移动
+          if (e.state === 'walk' && e.wp) {
+            dx = e.wp.x - e.x;
+            if (this._moveToward(e, e.wp.x, e.wp.y, speed, sdt, 2)) {
+              e.wp = null;
+            }
+          }
+        }
       }
+
       e.spr.setPosition(e.x, e.y);
       e.spr.setDepth(e.y);
       const vsize = e.def.size * e.visualScale;
@@ -788,19 +1111,30 @@ class GameScene extends Phaser.Scene {
       e._tintState = ts;
     }
 
-    // 塔攻击
+    // 建筑受击闪白
+    for (const key in this.towers) {
+      const b = this.towers[key];
+      if (gt < b.flashUntil) {
+        if (b._tintState !== 'flash') { b.spr.setTintFill(0xffffff); b._tintState = 'flash'; }
+      } else if (b._tintState === 'flash') {
+        b.spr.clearTint();
+        b._tintState = '';
+      }
+    }
+
+    // 塔攻击（索敌：距基地场距离最近者优先）
     for (const t of this.towerList) {
       if (t.type === 'buff') continue;
       t.cooldown -= sdt;
       if (t.cooldown > 0) continue;
       const mul = STAR_MUL[t.star];
       const range = t.def.range * mul.range * this.state.mods.rangeMul;
-      let best = null, bestIdx = -1;
+      let best = null, bestProg = Infinity;
       for (const e of this.enemies) {
         if (e.dead) continue;
         const d = Phaser.Math.Distance.Between(t.x, t.y, e.x, e.y);
-        if (d <= range && e.pathIdx > bestIdx) {
-          best = e; bestIdx = e.pathIdx;
+        if (d <= range && e.prog < bestProg) {
+          best = e; bestProg = e.prog;
         }
       }
       if (best) {

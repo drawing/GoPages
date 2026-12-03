@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="四个靠摄像头认动作的小游戏：抓虫大作战、抬盆接物、体感躲避球、体感拳击。画面只在本机处理，不上传。">
+<title>体感小游戏 · 闲亩</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2032%2032'%3E%3Crect%20width='32'%20height='32'%20rx='7'%20fill='%23f7f5f1'/%3E%3Ccircle%20cx='10'%20cy='16'%20r='3.4'%20fill='%235a4bff'/%3E%3Ccircle%20cx='16'%20cy='16'%20r='3.4'%20fill='%23ffd700'/%3E%3Ccircle%20cx='22'%20cy='16'%20r='3.4'%20fill='%2337352f'/%3E%3C/svg%3E">
+<script>
+    // 与上一级 /toys/ 用同一套约定：themes/sharp/layouts/partials/head.html 读 localStorage['theme']
+    // 并落到 html[data-theme]。这里的回落值 'light' 对应 config.yaml 的 params.colorScheme。
+    (function () {
+        var root = document.documentElement;
+        var saved = null;
+        try { saved = localStorage.getItem('theme'); } catch (e) {}
+        var t = saved || 'light';
+        if (t === 'auto') {
+            var mq = matchMedia('(prefers-color-scheme: dark)');
+            t = mq.matches ? 'dark' : 'light';
+            mq.addEventListener('change', function (e) {
+                root.dataset.theme = e.matches ? 'dark' : 'light';
+            });
+        }
+        root.dataset.theme = t;
+    })();
+</script>
+<style>
+    *, *::before, *::after { box-sizing: border-box; }
+
+    :root {
+        --bg: #f7f5f1;
+        --panel: #fffdf9;
+        --fg: #37352f;
+        --muted: #7d7668;
+        --border: #e5dfd4;
+        --accent: #1a4f8b;
+        --shadow: 0 6px 18px rgba(55, 53, 47, .07);
+        color-scheme: light;
+    }
+
+    html[data-theme="dark"] {
+        --bg: #191714;
+        --panel: #211f1b;
+        --fg: #e8e4dc;
+        --muted: #a49d90;
+        --border: #3a362e;
+        --accent: #7fa8dc;
+        --shadow: 0 6px 18px rgba(0, 0, 0, .45);
+        color-scheme: dark;
+    }
+
+    body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font: 16px/1.75 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+        -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent); text-underline-offset: 3px; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    .wrap { max-width: 760px; margin: 0 auto; padding: 32px 20px 56px; }
+
+    .crumb {
+        display: inline-block;
+        margin: 0 0 20px;
+        color: var(--muted);
+        font-size: 13px;
+        text-decoration: none;
+    }
+
+    .crumb:hover { color: var(--accent); }
+
+    .page-title {
+        margin: 0 0 20px;
+        padding-bottom: 12px;
+        border-bottom: 1px solid var(--border);
+        font-size: 22px;
+        font-weight: 600;
+        letter-spacing: .04em;
+    }
+
+    .hero { margin: 0 0 20px; padding-left: 12px; border-left: 3px solid var(--accent); }
+    .hero p { margin: 0; color: var(--muted); font-size: 15px; }
+
+    /* 四个游戏共用的前置条件，说一次就够，不必在每张卡片上重复 */
+    .note {
+        margin: 0 0 28px;
+        padding: 14px 18px 12px;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        background: var(--panel);
+    }
+
+    .note h2 { margin: 0 0 6px; font-size: 14px; font-weight: 600; letter-spacing: .04em; }
+
+    .note ul {
+        margin: 0;
+        padding-left: 20px;
+        color: var(--muted);
+        font-size: 14px;
+        line-height: 1.8;
+    }
+
+    .toys { display: flex; flex-direction: column; gap: 14px; margin: 0; padding: 0; list-style: none; }
+
+    .card {
+        display: flex;
+        align-items: flex-start;
+        gap: 16px;
+        padding: 18px 20px;
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        background: var(--panel);
+        color: var(--fg);
+        text-decoration: none;
+        transition: border-color .15s ease, transform .15s ease, box-shadow .15s ease;
+    }
+
+    .card:hover { border-color: var(--card-accent); transform: translateY(-1px); box-shadow: var(--shadow); }
+    .card:hover .title { color: var(--card-accent); }
+    .card:active { transform: translateY(0); box-shadow: none; }
+
+    /* 卡片强调色取各游戏自己的主色（均压暗，才在纸面上读得出）：
+       抓虫绿、抬盆紫、躲避球橙、拳击红 */
+    .card-bug { --card-accent: #388e3c; }
+    .card-basin { --card-accent: #6d28d9; }
+    .card-dodge { --card-accent: #d94f1e; }
+    .card-punch { --card-accent: #c92a37; }
+
+    html[data-theme="dark"] .card-bug { --card-accent: #6fcf73; }
+    html[data-theme="dark"] .card-basin { --card-accent: #a78bfa; }
+    html[data-theme="dark"] .card-dodge { --card-accent: #ff8a5c; }
+    html[data-theme="dark"] .card-punch { --card-accent: #ff6b76; }
+
+    .mark {
+        flex: 0 0 auto;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 48px;
+        height: 48px;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        background: var(--bg);
+    }
+
+    .body { min-width: 0; }
+    .title { margin: 0 0 4px; font-size: 19px; font-weight: 600; line-height: 1.4; }
+    .desc { margin: 0 0 10px; color: var(--muted); font-size: 14px; line-height: 1.7; }
+
+    .meta { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; }
+
+    .chip {
+        padding: 1px 9px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: var(--bg);
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.7;
+        white-space: nowrap;
+    }
+
+    /* 抓虫大作战：一只带背线的绿虫 */
+    .card-bug .mark i {
+        display: block;
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        background:
+            linear-gradient(90deg, transparent 46%, rgba(0, 0, 0, .3) 46% 54%, transparent 54%),
+            linear-gradient(160deg, #66bb6a, #2e7d32);
+        filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .2));
+    }
+
+    /* 抬盆接物：一只上宽下窄的盆 */
+    .card-basin .mark i {
+        display: block;
+        width: 26px;
+        height: 26px;
+        background: linear-gradient(180deg, #a78bfa, #6d28d9);
+        clip-path: polygon(0 22%, 100% 22%, 80% 100%, 20% 100%);
+        filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .2));
+    }
+
+    /* 体感躲避球：一颗带高光的橙球 */
+    .card-dodge .mark i {
+        display: block;
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        background: radial-gradient(circle at 32% 28%, #ffb08a, #ff6b35 55%, #c43e10);
+        filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .2));
+    }
+
+    /* 体感拳击：一面红白拳靶 */
+    .card-punch .mark i {
+        display: block;
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        background: radial-gradient(circle, #fff 0 18%, #e63946 18% 42%, #fff 42% 64%, #e63946 64% 100%);
+        filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .2));
+    }
+
+    .foot {
+        margin: 32px 0 0;
+        padding-top: 16px;
+        border-top: 1px solid var(--border);
+        color: var(--muted);
+        font-size: 13px;
+    }
+
+    .foot p { margin: 0; }
+
+    @media (max-width: 520px) {
+        .wrap { padding: 24px 16px 44px; }
+        .card { gap: 12px; padding: 15px 16px; }
+        .mark { width: 42px; height: 42px; border-radius: 10px; }
+        .card-bug .mark i { width: 22px; height: 22px; }
+        .card-basin .mark i { width: 22px; height: 22px; }
+        .card-dodge .mark i { width: 22px; height: 22px; }
+        .card-punch .mark i { width: 22px; height: 22px; }
+        .title { font-size: 17px; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+        .card { transition: none; }
+        .card:hover, .card:active { transform: none; }
+    }
+</style>
+</head>
+<body>
+    <div class="wrap">
+        <a class="crumb" href="../">← 小玩意</a>
+
+        <h1 class="page-title">体感小游戏</h1>
+
+        <div class="hero">
+            <p>四个都不用键盘鼠标，靠摄像头认你的手和身体。玩之前先看一眼下面这几条。</p>
+        </div>
+
+        <div class="note">
+            <h2>开玩之前</h2>
+            <ul>
+                <li>浏览器会请求摄像头权限；画面只在本机跑识别，不上传，也不录下来。</li>
+                <li>首次进入要从 CDN 拉 MediaPipe 的模型，需要联网，之后走缓存。</li>
+                <li>摄像头只在 https 或 localhost 下可用，http 页面拿不到。</li>
+                <li>光线要足；认全身的那三个得往后退，让整个人进到画面里。</li>
+            </ul>
+        </div>
+
+        <ul class="toys">
+            <li>
+                <a class="card card-bug" href="bug-catcher/">
+                    <span class="mark" aria-hidden="true"><i></i></span>
+                    <div class="body">
+                        <h2 class="title">抓虫大作战</h2>
+                        <p class="desc">摄像头认你的手，虫子满屏爬，伸手去抓；30 秒限时冲分。</p>
+                        <p class="meta">
+                            <span class="chip">手势识别</span>
+                            <span class="chip">30 秒限时</span>
+                            <span class="chip">排行存在本地</span>
+                        </p>
+                    </div>
+                </a>
+            </li>
+
+            <li>
+                <a class="card card-basin" href="carry-basin/">
+                    <span class="mark" aria-hidden="true"><i></i></span>
+                    <div class="body">
+                        <h2 class="title">抬盆接物</h2>
+                        <p class="desc">双手隔空抬一只盆，接住掉下来的食物；两手要平，倾斜太大盆会掉，60 秒限时。</p>
+                        <p class="meta">
+                            <span class="chip">全身姿态</span>
+                            <span class="chip">60 秒限时</span>
+                            <span class="chip">排行存在本地</span>
+                        </p>
+                    </div>
+                </a>
+            </li>
+
+            <li>
+                <a class="card card-dodge" href="dodge-ball/">
+                    <span class="mark" aria-hidden="true"><i></i></span>
+                    <div class="body">
+                        <h2 class="title">体感躲避球</h2>
+                        <p class="desc">球朝你飞来，挪动身体躲开；被砸中扣血，看能撑到几时。</p>
+                        <p class="meta">
+                            <span class="chip">全身姿态</span>
+                            <span class="chip">扣血制</span>
+                            <span class="chip">排行存在本地</span>
+                        </p>
+                    </div>
+                </a>
+            </li>
+
+            <li>
+                <a class="card card-punch" href="punch-boxing/">
+                    <span class="mark" aria-hidden="true"><i></i></span>
+                    <div class="body">
+                        <h2 class="title">体感拳击</h2>
+                        <p class="desc">靶子在屏幕上冒出来，挥拳打过去；60 秒限时，出拳要快。</p>
+                        <p class="meta">
+                            <span class="chip">全身姿态</span>
+                            <span class="chip">60 秒限时</span>
+                            <span class="chip">排行存在本地</span>
+                        </p>
+                    </div>
+                </a>
+            </li>
+        </ul>
+
+        <footer class="foot">
+            <p>四个游戏各自成一体，互不相通；最高分只存在你自己这台设备的浏览器里。</p>
+        </footer>
+    </div>
+</body>
+</html>

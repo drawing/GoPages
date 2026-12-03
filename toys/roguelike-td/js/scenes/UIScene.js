@@ -44,18 +44,26 @@ class UIScene extends Phaser.Scene {
     this.txtGold = this._text(X + 176, y, '120', 16, PALETTE.gold);
     this.txtGold.setOrigin(0, 0.5);
 
-    y += 34;
-    // 分隔线
-    this._hr(X + 16, y, W - 32);
+    y += 22;
+    // 每波经济产出
+    this.txtIncome = this._text(X + 26, y, '⛏ 每波产出 +0', 12, 0xf2d544);
+    this.txtIncome.setOrigin(0, 0.5);
+
     y += 16;
+    this._hr(X + 16, y, W - 32);
+    y += 18;
+
+    // ===== 建造行：抽塔 / 金矿 / 石墙 =====
+    this._makeBuildButtons(y);
+    y += 36 + 16;
 
     // ===== 待放置塔区 =====
-    this._text(X + 20, y, '🎁 待放置（点击选中，再点地图）', 13, 0xc9b8e8).setOrigin(0, 0.5);
-    y += 24;
+    this._text(X + 20, y, '🎁 待放置（点击选中，再点地图）', 12, 0xc9b8e8).setOrigin(0, 0.5);
+    y += 20;
     this.dropsStartY = y;
     this.dropSlots = [];
     // 3 列 × 2 行，_makeDropSlot 接收中心坐标
-    const slotW = 88, slotH = 80, colGap = 100, rowGap = 88;
+    const slotW = 84, slotH = 64, colGap = 96, rowGap = 72;
     const col0 = X + 20 + slotW/2;      // 第一列中心
     const row0 = y + slotH/2;           // 第一行中心
     for (let i = 0; i < 6; i++) {
@@ -64,14 +72,13 @@ class UIScene extends Phaser.Scene {
       const slot = this._makeDropSlot(cx, cy);
       this.dropSlots.push(slot);
     }
-    // 两行槽位共占 rowGap + slotH 高度（第二行中心在 row0+rowGap，底部再 +slotH/2）
-    y += rowGap + slotH + 12;
+    y += rowGap + slotH + 8;
 
     this._hr(X + 16, y, W - 32);
     y += 16;
 
-    // ===== 塔信息区 =====
-    this._text(X + 20, y, '🔍 塔信息', 13, 0xc9b8e8).setOrigin(0, 0.5);
+    // ===== 建筑信息区 =====
+    this._text(X + 20, y, '🔍 建筑信息', 13, 0xc9b8e8).setOrigin(0, 0.5);
     y += 22;
     this.towerInfoY = y;
     this.towerInfoContainer = this.add.container(X + 20, y);
@@ -124,9 +131,19 @@ class UIScene extends Phaser.Scene {
 
     this._on('gold-changed', v => {
       this.txtGold.setText(v);
+      this._refreshBuildButtons();
       // 金币变化时刷新当前选中面板，让升级按钮的置灰态实时更新
       if (this.selectedTower) this._showTowerInfo(this.selectedTower);
       else if (this.baseInfoShown) this._showBaseInfo();
+    });
+    this._on('income-changed', v => this.txtIncome.setText(`⛏ 每波产出 +${v}`));
+    this._on('draw-cost-changed', () => this._refreshBuildButtons());
+    this._on('build-selected', kind => {
+      this._refreshBuildHighlight(kind);
+      if (kind) this.txtHint.setText('建造模式：点地图放置，右键/Esc 取消');
+    });
+    this._on('building-destroyed', b => {
+      if (this.selectedTower === b) this._showTowerInfo(null);
     });
     this._on('hp-changed', v => this.txtHp.setText(`${Math.max(0, v)} / ${this.game_.state.baseHp}`));
     this._on('wave-start', info => {
@@ -158,6 +175,8 @@ class UIScene extends Phaser.Scene {
     this._refreshDrops(this.game_.pendingDrops);
     this.txtGold.setText(this.game_.state.gold);
     this.txtHp.setText(`${this.game_.state.hp} / ${this.game_.state.baseHp}`);
+    this.txtIncome.setText(`⛏ 每波产出 +${this.game_.incomePerWave}`);
+    this._refreshBuildButtons();
     this.txtPreviewComp.setText(this._previewText(this.game_.nextWaveDef));
   }
 
@@ -207,6 +226,8 @@ class UIScene extends Phaser.Scene {
     const counts = {};
     for (const g of def.list) counts[g.type] = (counts[g.type] || 0) + g.count;
     let s = Object.entries(counts).map(([t, c]) => `${ENEMY_TYPES[t].name}×${c}`).join('  ');
+    const names = (def.portalIdxs || []).map(i => this.game_.mapData.portals[i].name).join('/');
+    if (names) s += `  来向: ${names}`;
     if (def.boss) s = 'BOSS 波！' + s;
     if (def.affix) s += `\n词缀「${def.affix.name}」${def.affix.desc}`;
     if (def.eliteCount) s += `\n混入 ${def.eliteCount} 个精英（金血条）`;
@@ -231,6 +252,12 @@ class UIScene extends Phaser.Scene {
       st.setStroke('#2b1e14', 4);
       c.add(st);
     }
+    if (info.portalNames && info.portalNames.length) {
+      const pt = this._text(0, sub ? 72 : 44, `来向: ${info.portalNames.join('、')}`, 16, 0xc9a0ff, 'bold', 'center');
+      pt.setOrigin(0.5);
+      pt.setStroke('#2b1e14', 4);
+      c.add(pt);
+    }
     c.setAlpha(0);
     c.setScale(0.8);
     this.tweens.add({ targets: c, alpha: 1, scale: 1, duration: 250, ease: 'Back.Out' });
@@ -243,21 +270,55 @@ class UIScene extends Phaser.Scene {
     this.banner = c;
   }
 
+  // ===== 建造行：抽塔（价格递增）/ 金矿 / 石墙 =====
+  _makeBuildButtons(y) {
+    const X = CFG.MAP_W;
+    const g = this.game_;
+    this.drawBtn = this._makeButton(X + 20, y, 92, 36, `抽塔 ${g.drawCost()}g`, PALETTE.gold, () => {
+      g.buyDraw();
+    }, false);
+    this.mineBtn = this._makeButton(X + 126, y, 92, 36, `金矿 ${BUILDINGS.mine.cost}g`, 0xf2d544, () => {
+      g.selectBuild('mine');
+    }, false);
+    this.wallBtn = this._makeButton(X + 232, y, 92, 36, `石墙 ${BUILDINGS.wall.cost}g`, 0xb8aea2, () => {
+      g.selectBuild('wall');
+    }, false);
+    this.mineBtn.setData('kind', 'mine');
+    this.wallBtn.setData('kind', 'wall');
+  }
+
+  _refreshBuildButtons() {
+    if (!this.drawBtn || !this.game_ || !this.game_.state) return;
+    const g = this.game_;
+    const cost = g.drawCost();
+    this.drawBtn.getData('label').setText(`抽塔 ${cost}g`);
+    this.drawBtn.setAlpha(g.state.gold >= cost && g.pendingDrops.length < 6 ? 1 : 0.55);
+    this.mineBtn.setAlpha(g.state.gold >= BUILDINGS.mine.cost ? 1 : 0.55);
+    this.wallBtn.setAlpha(g.state.gold >= BUILDINGS.wall.cost ? 1 : 0.55);
+  }
+
+  _refreshBuildHighlight(kind) {
+    for (const btn of [this.mineBtn, this.wallBtn]) {
+      const sel = btn.getData('kind') === kind;
+      btn.getData('bg').setStrokeStyle(sel ? 3 : 2, sel ? PALETTE.gold : PALETTE.ink, 1);
+    }
+  }
+
   _makeDropSlot(cx, cy) {
     // cx,cy 为槽位中心。所有子元素以原点(0,0)为中心排布。
     // 关键：交互绑在 bg 矩形上而非 Container 上——Phaser Container 的 hitArea
     // 坐标系原点不在中心，会导致命中区偏移（表现为"只有上半截能 hover"）。
     // 普通 GameObject(bg) 的 hitTest 走标准世界坐标，覆盖整个视觉框，最可靠。
-    const BW = 88, BH = 80;
+    const BW = 84, BH = 64;
     const container = this.add.container(cx, cy);
     const bg = this.add.rectangle(0, 0, BW, BH, PALETTE.panelLight, 0.6);
     bg.setStrokeStyle(2, PALETTE.ink, 0.8);
     container.add(bg);
-    const spr = this.add.image(0, -10, '__WHITE');
+    const spr = this.add.image(0, -8, '__WHITE');
     spr.setVisible(false);
     spr.setScale(0.82);
     container.add(spr);
-    const label = this._text(0, 28, '', 11, 0xffffff, 'bold', 'center');
+    const label = this._text(0, 22, '', 10, 0xffffff, 'bold', 'center');
     label.setOrigin(0.5, 0.5);
     container.add(label);
     container.setSize(BW, BH);
@@ -319,7 +380,7 @@ class UIScene extends Phaser.Scene {
       const label = slot.getData('label');
       if (drop) {
         slot.setData('drop', drop);
-        spr.setTexture(`tower_${drop.type}_${drop.star}`).setVisible(true).setScale(1.1 * CFG.IS);
+        spr.setTexture(`tower_${drop.type}_${drop.star}`).setVisible(true).setScale(0.95 * CFG.IS);
         const def = TOWER_TYPES[drop.type];
         label.setText(`${def.name} ${'★'.repeat(drop.star)}`);
       } else {
@@ -337,66 +398,105 @@ class UIScene extends Phaser.Scene {
     }
   }
 
-  _showTowerInfo(tower) {
+  _showTowerInfo(b) {
     this.towerInfoContainer.removeAll(true);
-    this.selectedTower = tower;
+    this.selectedTower = b;
     if (this.rangeCircle) { this.rangeCircle.destroy(); this.rangeCircle = null; }
-    if (!tower) {
-      const t = this._text(0, 0, '点击地图上的塔查看详情\n点击大本营可升级城墙', 12, 0xa89ac8);
+    if (!b) {
+      const t = this._text(0, 0, '点击地图上的建筑查看详情\n点击大本营可升级城墙', 12, 0xa89ac8);
       this.towerInfoContainer.add(t);
       return;
     }
-    const def = TOWER_TYPES[tower.type];
-    const mul = STAR_MUL[tower.star];
-    const dmg = Math.round(def.dmg * mul.dmg * this.game_.state.mods.dmgMul * (tower.auraDmg || 1));
-    const range = Math.round(def.range * mul.range * this.game_.state.mods.rangeMul);
-    const rate = (def.fireRate * mul.rate * this.game_.state.mods.rateMul * (tower.auraRate || 1)).toFixed(2);
+    const g = this.game_;
+    const st = g.state;
+    const kind = b.kind || 'tower';
 
-    // 图标
-    const icon = this.add.image(24, 24, `tower_${tower.type}_${tower.star}`).setScale(1.1 * CFG.IS);
+    // 图标与名称
+    let tex, name, desc, stats;
+    if (kind === 'mine') {
+      const rich = g.mapData.ores[`${b.gx},${b.gy}`] || 1;
+      const out = Math.round(BUILDINGS.mine.output[b.level - 1] * rich);
+      tex = `tower_mine_${b.level}`;
+      name = `金矿 Lv.${b.level}${rich > 1 ? '（富矿）' : ''}`;
+      desc = BUILDINGS.mine.desc;
+      stats = `产出: ${out} 金/波\n耐久: ${Math.ceil(b.hp)} / ${b.maxHp}\n升级提升产出与耐久`;
+    } else if (kind === 'wall') {
+      tex = 'tower_wall';
+      name = '石墙';
+      desc = BUILDINGS.wall.desc;
+      stats = `耐久: ${Math.ceil(b.hp)} / ${b.maxHp}\n敌人会绕路，绕不动就拆`;
+    } else {
+      const def = TOWER_TYPES[b.type];
+      const mul = STAR_MUL[b.star];
+      const dmg = Math.round(def.dmg * mul.dmg * st.mods.dmgMul * (b.auraDmg || 1));
+      const range = Math.round(def.range * mul.range * st.mods.rangeMul);
+      const rate = (def.fireRate * mul.rate * st.mods.rateMul * (b.auraRate || 1)).toFixed(2);
+      tex = `tower_${b.type}_${b.star}`;
+      name = `${def.name} ${'★'.repeat(b.star)}`;
+      desc = def.desc;
+      stats = `伤害: ${dmg}  射程: ${range}\n攻速: ${rate}s/发\n耐久: ${Math.ceil(b.hp)} / ${b.maxHp}`;
+    }
+    const icon = this.add.image(24, 24, tex).setScale(1.1 * CFG.IS);
     this.towerInfoContainer.add(icon);
+    const nameT = this._text(56, 8, name, 15, PALETTE.gold, 'bold');
+    this.towerInfoContainer.add(nameT);
+    const descT = this._text(56, 28, desc, 11, 0xc9b8e8);
+    descT.setWordWrapWidth(CFG.UI_W - 100);
+    this.towerInfoContainer.add(descT);
+    const statsT = this._text(0, 56, stats, 12, 0xffffff);
+    this.towerInfoContainer.add(statsT);
 
-    const name = this._text(56, 8, `${def.name} ${'★'.repeat(tower.star)}`, 15, PALETTE.gold, 'bold');
-    this.towerInfoContainer.add(name);
-    const desc = this._text(56, 28, def.desc, 11, 0xc9b8e8);
-    this.towerInfoContainer.add(desc);
+    // 按钮行：升级 / 修理 / 出售（宽 92，x = 0 / 100 / 200）
+    const addBtn = (x, label, color, disabled, onClick) => {
+      const btn = this._makeButton(x, 118, 92, 32, label, color, onClick, disabled);
+      this.towerInfoContainer.add(btn);
+    };
 
-    const stats = this._text(0, 56,
-      `伤害: ${dmg}\n射程: ${range}\n攻速: ${rate}s/发`, 12, 0xffffff);
-    this.towerInfoContainer.add(stats);
+    if (kind === 'tower') {
+      const maxed = b.star >= 4;
+      const upCost = maxed ? 0 : Math.round(g._towerValue({ star: b.star + 1 }) * 0.7 * st.mods.upCostMul);
+      addBtn(0, maxed ? '已满级 ★4' : `升级 (${upCost}g)`, PALETTE.gold, maxed || st.gold < upCost, () => {
+        if (st.gold >= upCost) {
+          st.gold -= upCost;
+          g.events.emit('gold-changed', st.gold);
+          g.upgradeTower(b, b.star + 1);
+          this._showTowerInfo(b);
+        }
+      });
+    } else if (kind === 'mine') {
+      const maxed = b.level >= BUILDINGS.mine.maxLevel;
+      const upCost = maxed ? 0 : BUILDINGS.mine.upCosts[b.level - 1];
+      addBtn(0, maxed ? '已满级 Lv.3' : `升级 (${upCost}g)`, PALETTE.gold, maxed || st.gold < upCost, () => {
+        if (g.upgradeMine(b)) this._showTowerInfo(b);
+      });
+    }
 
-    // 按钮：升级（常驻，满级/金币不足则置灰）+ 出售（位置固定，避免误点）
-    const maxed = tower.star >= 4;
-    const upCost = maxed ? 0 : Math.round(this.game_._towerValue({ star: tower.star + 1 }) * 0.7 * this.game_.state.mods.upCostMul);
-    const canAfford = this.game_.state.gold >= upCost;
-    const upDisabled = maxed || !canAfford;
-    const upLabel = maxed ? '已满级 ★4' : `升级 (${upCost}金)`;
-    const upBtn = this._makeButton(0, 116, 130, 32, upLabel, PALETTE.gold, () => {
-      if (this.game_.state.gold >= upCost) {
-        this.game_.state.gold -= upCost;
-        this.game_.events.emit('gold-changed', this.game_.state.gold);
-        this.game_.upgradeTower(tower, tower.star + 1);
-        this._showTowerInfo(tower);
-      } else {
-        this.txtHint.setText('金币不足！');
-      }
-    }, upDisabled);
-    this.towerInfoContainer.add(upBtn);
+    // 修理（满耐久置灰）
+    const damaged = b.hp < b.maxHp;
+    const repCost = g.repairCost(b);
+    const repX = kind === 'wall' ? 0 : 100;
+    addBtn(repX, damaged ? `修理 (${repCost}g)` : '耐久已满', 0x6ec8e8, !damaged || st.gold < repCost, () => {
+      if (g.repairBuilding(b)) this._showTowerInfo(b);
+    });
 
-    // 出售按钮始终固定在 x=140，不随升级按钮是否存在而移动
-    const sellValue = Math.round(this.game_._towerValue(tower) * 0.6);
-    const sellBtn = this._makeButton(140, 116, 130, 32, `出售 (+${sellValue})`, 0xe0554a, () => {
-      this.game_.sellTower(tower);
+    // 出售
+    const sellValue = Math.round(b.invested * 0.6);
+    const sellX = kind === 'wall' ? 100 : 200;
+    addBtn(sellX, `出售 (+${sellValue})`, 0xe0554a, false, () => {
+      g.sellTower(b);
       this._showTowerInfo(null);
-    }, false);
-    this.towerInfoContainer.add(sellBtn);
+    });
 
-    // 显示射程圈
-    if (this.rangeCircle) this.rangeCircle.destroy();
-    this.rangeCircle = this.add.circle(tower.x, tower.y, range, 0xffffff, 0.08);
-    this.rangeCircle.setStrokeStyle(2, 0xffffff, 0.5);
-    this.rangeCircle.setDepth(3);
-    this.game_.rangeCircle = this.rangeCircle;
+    // 攻击塔显示射程圈
+    if (kind === 'tower' && b.type !== 'buff') {
+      const def = TOWER_TYPES[b.type];
+      const mul = STAR_MUL[b.star];
+      const range = def.range * mul.range * st.mods.rangeMul;
+      this.rangeCircle = this.add.circle(b.x, b.y, range, 0xffffff, 0.08);
+      this.rangeCircle.setStrokeStyle(2, 0xffffff, 0.5);
+      this.rangeCircle.setDepth(3);
+      g.rangeCircle = this.rangeCircle;
+    }
   }
 
   // 大本营信息面板：显示等级、血量，提供升级按钮（满级/金币不足置灰）
@@ -539,6 +639,8 @@ class UIScene extends Phaser.Scene {
     c.add(t);
     c.setSize(w, h);
     c.setData('disabled', !!disabled);
+    c.setData('bg', bg);
+    c.setData('label', t);
     if (!disabled) {
       // 交互绑在 bg 矩形上（避免 Container hitArea 坐标系偏移问题）
       bg.setInteractive({ useHandCursor: true });

@@ -82,31 +82,58 @@ const STAR_MUL = {
 };
 
 // 敌人类型（size 为纯视觉尺寸，已按 1.5 倍放大以匹配 72px tile）
+// atk/atkRate：路被建筑挡住时拆建筑的攻击力与攻速；eco：工程兵优先拆经济建筑
 const ENEMY_TYPES = {
   slime: {
     name: '史莱姆', color: 0x7ad97a, accent: 0x2d6b2d,
     hp: 30, speed: 55, gold: 6, size: 24, shape: 'blob',
+    atk: 5, atkRate: 1.1,
   },
   bat: {
     name: '蝙蝠', color: 0x9a6bd9, accent: 0x3a1f6b,
     hp: 22, speed: 90, gold: 8, size: 21, shape: 'wing',
-    flying: true,
+    flying: true, atk: 0, atkRate: 1,
   },
   golem: {
     name: '石魔', color: 0xa89078, accent: 0x4a3a2a,
     hp: 110, speed: 38, gold: 18, size: 32, shape: 'block',
-    armor: 0.25,
+    armor: 0.25, atk: 18, atkRate: 1.3,
   },
   imp: {
     name: '小恶魔', color: 0xe85d5d, accent: 0x6b1f1f,
     hp: 45, speed: 78, gold: 10, size: 22, shape: 'horn',
+    atk: 8, atkRate: 0.9,
+  },
+  sapper: {
+    name: '工程兵', color: 0xd9a844, accent: 0x6b4a10,
+    hp: 70, speed: 62, gold: 14, size: 24, shape: 'sapper',
+    atk: 14, atkRate: 0.9, eco: true,
   },
   boss: {
     name: 'BOSS', color: 0xff9a3f, accent: 0x7a3a10,
     hp: 900, speed: 32, gold: 120, size: 44, shape: 'boss',
-    armor: 0.35,
+    armor: 0.35, atk: 50, atkRate: 1.2,
   },
 };
+
+// 经济/防御建筑（与塔共用格子，抢地皮）
+const BUILDINGS = {
+  mine: {
+    name: '金矿', cost: 60, hp: 90, hpPerLevel: 40, maxLevel: 3,
+    output: [12, 22, 36], upCosts: [50, 90],
+    desc: '建在矿脉上，每波产金；富矿 x1.6',
+  },
+  wall: {
+    name: '石墙', cost: 15, hp: 320,
+    desc: '廉价结实，阻挡敌人路线',
+  },
+};
+
+// 敌人寻路时"拆掉该建筑"的折算代价：绕路不超过此值就绕，否则拆
+const BREAK_COST = { wall: 10, mine: 8, tower: 14 };
+
+// 塔耐久：随星级提升
+function towerHp(star) { return 70 + 30 * star; }
 
 // 波次词缀（非 Boss 波概率出现，改变本波敌人属性）
 const WAVE_AFFIXES = [
@@ -152,8 +179,9 @@ const TALENTS = [
   { id: 'glass_cannon',name: '玻璃大炮', icon: '☠', rarity: 'epic',   stack: true,  desc: '伤害 +35%，但基地生命上限 -5', apply: s => { s.mods.dmgMul *= 1.35; s.baseHp = Math.max(5, s.baseHp - 5); s.hp = Math.min(s.hp, s.baseHp); } },
 ];
 
-// 波次生成：返回 { list, affix, eliteCount, boss }
-function makeWave(n) {
+// 波次生成：返回 { list, affix, eliteCount, boss, portalIdxs }
+// portalCount 为地图出怪门数量；每组敌人分配一个进攻门
+function makeWave(n, portalCount = 1) {
   const list = [];
   const base = 4 + Math.floor(n * 1.6);
   let hpMul = 1 + (n - 1) * 0.28;
@@ -168,8 +196,16 @@ function makeWave(n) {
   }
   const countMul = affix && affix.countMul ? affix.countMul : 1;
 
+  // 进攻门：前期单门，3 波起概率双门，Boss 波必双门
+  const portalIdxs = [Math.floor(Math.random() * portalCount)];
+  if (portalCount > 1 && n >= 3 && (boss || Math.random() < 0.45)) {
+    const second = (portalIdxs[0] + 1 + Math.floor(Math.random() * (portalCount - 1))) % portalCount;
+    portalIdxs.push(second);
+  }
+  const randPortal = () => portalIdxs[Math.floor(Math.random() * portalIdxs.length)];
+
   if (boss) {
-    list.push({ type: 'boss', count: 1 + Math.floor(n / 10), gap: 1.6, hpMul: hpMul * 0.9, speedMul });
+    list.push({ type: 'boss', count: 1 + Math.floor(n / 10), gap: 1.6, hpMul: hpMul * 0.9, speedMul, delay: 0 });
     list.push({ type: 'imp', count: Math.floor(base * 0.6), gap: 0.5, hpMul, speedMul, delay: 2 });
   } else {
     const pool = ['slime'];
@@ -177,17 +213,22 @@ function makeWave(n) {
     if (n >= 3) pool.push('imp');
     if (n >= 4) pool.push('golem');
     const type = pool[Math.floor(Math.random() * pool.length)];
-    list.push({ type, count: Math.max(1, Math.round(base * countMul)), gap: 0.55 + Math.random() * 0.3, hpMul, speedMul });
+    list.push({ type, count: Math.max(1, Math.round(base * countMul)), gap: 0.55 + Math.random() * 0.3, hpMul, speedMul, delay: 0 });
     if (n >= 3 && Math.random() < 0.5) {
       const t2 = pool[Math.floor(Math.random() * pool.length)];
       list.push({ type: t2, count: Math.max(1, Math.round(base * 0.5 * countMul)), gap: 0.4, hpMul, speedMul, delay: base * 0.4 });
     }
+    // 工程兵：专拆金矿，逼玩家分兵保护经济
+    if (n >= 4 && Math.random() < 0.35) {
+      list.push({ type: 'sapper', count: 1 + Math.floor(n / 6), gap: 1.2, hpMul, speedMul, delay: 3 });
+    }
   }
+  for (const g of list) g.portal = randPortal();
 
   let eliteCount = 0;
   if (!boss && n >= 4 && Math.random() < 0.55) eliteCount = n >= 9 ? 2 : 1;
 
-  return { list, affix, eliteCount, boss };
+  return { list, affix, eliteCount, boss, portalIdxs };
 }
 
 // ===== 像素数值统一缩放 =====
